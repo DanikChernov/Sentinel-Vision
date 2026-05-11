@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
-
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
@@ -99,9 +97,50 @@ def stop_source(source_id: str) -> ApiEnvelope:
     return ApiEnvelope(payload={"source": state})
 
 
+@app.get("/api/sources/{source_id}/stream.mjpg", include_in_schema=False)
+def source_stream(source_id: str) -> StreamingResponse:
+    try:
+        stream = manager.preview_stream(source_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Source not running") from exc
+    return StreamingResponse(
+        stream,
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
+@app.get("/api/sources/{source_id}/preview.jpg", include_in_schema=False)
+def source_preview(source_id: str) -> Response:
+    try:
+        frame_bytes, revision = manager.preview_frame(source_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Source not running") from exc
+    except RuntimeError:
+        return Response(status_code=204)
+    return Response(
+        content=frame_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "X-Sentinel-Preview-Revision": str(revision),
+        },
+    )
+
+
 @app.get("/api/identities", response_model=ApiEnvelope)
 def identities() -> ApiEnvelope:
     return ApiEnvelope(payload={"identities": manager.identity_registry.snapshot()})
+
+
+@app.get("/api/events", response_model=ApiEnvelope)
+def events() -> ApiEnvelope:
+    return ApiEnvelope(payload={"events": manager.recent_events()})
+
+
+@app.get("/api/predictions", response_model=ApiEnvelope)
+def predictions() -> ApiEnvelope:
+    return ApiEnvelope(payload={"predictions": manager.predictions()})
 
 
 @app.websocket("/ws/dashboard")
@@ -113,4 +152,3 @@ async def dashboard_socket(websocket: WebSocket) -> None:
             await asyncio.sleep(1.0)
     except WebSocketDisconnect:
         return
-

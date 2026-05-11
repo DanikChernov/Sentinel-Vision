@@ -1,44 +1,81 @@
 # Sentinel Vision Console
 
-Sentinel Vision Console is a local-first video intelligence stack with:
+Sentinel Vision Console is a local-first perception stack for realtime and delayed camera intelligence. It ingests webcams, RTSP feeds, HTTP streams, and local video files, then applies modular preprocessing, detection, tracking, identity persistence, postprocessing, event generation, and optional predictive pattern learning without requiring a cloud backend.
 
-- live object and person detection from webcams, RTSP streams, HTTP feeds, or local video files
-- per-object tracking with stable unique labels such as `person-001`
-- re-identification memory so the same object can recover its label after leaving frame and returning
-- an optional vision labeler hook you can later fine-tune with QLoRA for your own datasets
-- a React dashboard served by FastAPI, so one process hosts both the API and the UI
+Sentinel also serves as an early experimental foundation for broader local-first perception work, with strong alignment toward Epyk-3-style camera intelligence systems and exploratory relevance to Myne-2 spatial awareness experiments.
+
+## Core capabilities
+
+- live object and person detection from webcams, RTSP streams, HTTP feeds, and local video files
+- unique per-object identity labels such as `person-001`
+- re-identification memory when an object leaves and later re-enters frame
+- delayed intelligence mode with rolling frame buffers and stabilized output
+- modular preprocessing and postprocessing stages
+- structured perception events stored locally
+- optional local predictive arrival/departure and occupancy pattern estimation
+- optional vision labeler hook you can fine-tune with QLoRA for semantic refinement
+- React dashboard served directly by FastAPI
 - helper scripts for exposing the dashboard over ngrok and tunneling SSH to the host
+
+## Operating modes
+
+Sentinel supports two operating styles per source:
+
+1. `live_low_latency`
+   - minimal delay
+   - lighter preprocessing
+   - configurable detector cadence
+   - faster output with rougher identity decisions
+
+2. `delayed_intelligence`
+   - rolling 5-10 second buffer by default
+   - stronger identity persistence and postprocessing
+   - detector scheduling, score-weighted identity matching, event generation, and prediction hooks
+   - stabilized delayed output assembled at configurable output FPS
 
 ## Architecture
 
-- `backend/app/main.py`: FastAPI application, REST API, WebSocket stream, static frontend hosting
-- `backend/app/video.py`: source workers, frame ingestion, detection, tracking, preview rendering
-- `backend/app/identity.py`: global identity registry and re-identification memory
-- `frontend/`: React dashboard served directly by FastAPI
-- `train/`: dataset preparation and QLoRA training scripts for the optional vision labeler
+- `backend/app/main.py`: FastAPI application, REST API, WebSocket dashboard stream, static frontend hosting
+- `backend/app/source_manager.py`: source lifecycle, shared services, snapshot aggregation
+- `backend/app/video.py`: source workers, frame buffering, scheduling, worker pipeline orchestration
+- `backend/app/preprocess.py`: modular preprocessing before detection
+- `backend/app/postprocess.py`: stable output assembler, smoothing, capped output emission
+- `backend/app/identity.py`: weighted identity matching and persistence memory
+- `backend/app/evolution.py`: lightweight evolutionary tuning of identity match weights
+- `backend/app/events.py`: local structured event engine
+- `backend/app/prediction.py`: opt-in local prediction engine for recurring activity patterns
+- `backend/app/pipeline.py`: frame buffer and performance instrumentation helpers
+- `frontend/`: dashboard
+- `train/`: dataset preparation and QLoRA scripts for the optional vision labeler
 
 ## Runtime model split
 
-The system uses two model paths:
+The system still uses two model paths:
 
-1. `YOLO + DeepSORT` for box detection and frame-to-frame tracking
-2. `Mini labeler` for semantic refinement of object labels from cropped detections
+1. `YOLO + DeepSORT` for box detection and track continuity
+2. `Mini labeler` for semantic refinement of cropped detections
 
-The included QLoRA trainer fine-tunes the second path. That gives you a practical way to teach the system custom domain labels without replacing the detector. If you later need new bounding-box classes, add a detector fine-tuning pipeline separately.
+The included QLoRA trainer fine-tunes the second path. If you later need new detector classes or better box geometry for a domain-specific ontology, add a detector fine-tuning workflow separately.
+
+## Local-first privacy framing
+
+Sentinel is designed for local processing, local event storage, and local prediction history by default. The predictive behavior module is intended for consent-based home and work automation scenarios where users explicitly choose to retain event history for expected-activity estimation. It is not positioned as a covert monitoring system.
 
 ## Setup
 
-The current workspace already has a local virtualenv at `.venv`. Use that interpreter directly on this machine:
+The repository already includes a local virtual environment at `.venv`. Use that interpreter directly:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Optional training dependencies:
+Optional training stack:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-train.txt
 ```
+
+No extra runtime dependencies were introduced beyond the existing Python stack. The new features are mostly implemented as optional modules around the current architecture.
 
 ## Run the stack
 
@@ -46,14 +83,49 @@ Optional training dependencies:
 .\scripts\run_backend.ps1
 ```
 
-Open `http://127.0.0.1:8000`.
+Open:
 
-## Add sources
+```text
+http://127.0.0.1:8000
+```
+
+## Source types
 
 - USB webcam: source type `camera`, camera index `0`
 - RTSP feed: source type `rtsp`, URI like `rtsp://user:pass@host:554/stream`
 - HTTP stream: source type `http`, URI to the stream endpoint
 - Local file: source type `file`, absolute file path
+
+## Source pipeline settings
+
+Each source can now carry pipeline settings such as:
+
+- processing mode
+- delay seconds
+- target output FPS
+- max buffer seconds
+- detector interval for live mode
+- detector interval for delayed mode
+- preprocessing enable/disable
+- optional denoise / lighting normalization / ROI parameters
+- debug overlay enable/disable
+
+These settings are exposed through the source API payload and stored in `data/runtime/sources.json`.
+
+## Runtime APIs
+
+- `GET /api/dashboard`
+- `GET /api/sources`
+- `POST /api/sources`
+- `PATCH /api/sources/{source_id}`
+- `POST /api/sources/{source_id}/start`
+- `POST /api/sources/{source_id}/stop`
+- `DELETE /api/sources/{source_id}`
+- `GET /api/identities`
+- `GET /api/events`
+- `GET /api/predictions`
+- `GET /api/health`
+- `WS /ws/dashboard`
 
 ## Remote dashboard access with ngrok
 
@@ -71,6 +143,29 @@ Expose SSH on the Windows host, after OpenSSH Server is installed and running:
 
 An ngrok config template is included at `config/ngrok.example.yml`.
 
+## Configuration
+
+Sentinel supports environment variables and optional config files. If present, the app will read:
+
+- `config/sentinel.json`
+- `config/sentinel.yml`
+- `config/sentinel.yaml`
+- or a custom path from `SENTINEL_CONFIG_PATH`
+
+Key settings include:
+
+- default processing mode
+- default delay seconds
+- target output FPS
+- detect interval for live and delayed modes
+- inference width and height
+- preprocessing enable/disable
+- evolution optimizer enable/disable
+- prediction engine enable/disable
+- debug overlays enable/disable
+- max buffer seconds
+- event history limit
+
 ## QLoRA training flow
 
 1. Build an instruction dataset from images and labels:
@@ -85,9 +180,17 @@ An ngrok config template is included at `config/ngrok.example.yml`.
 .\.venv\Scripts\python.exe .\train\train_vlm_qlora.py --dataset .\data\labeler.jsonl --output-dir .\artifacts\qlora-labeler
 ```
 
-3. Set `SENTINEL_VLM_ADAPTER_PATH` to the adapter directory before starting the backend.
+3. Set `SENTINEL_VLM_ADAPTER_PATH` and optionally `SENTINEL_VLM_ENABLED=true` before starting the backend.
 
 ## Windows training note
 
-The runtime server is fine on Windows. QLoRA training itself is more reliable on CUDA-backed Linux or WSL2 than native Windows, especially when `bitsandbytes` is involved. The training script is included here, but for sustained training work you should expect to run it in WSL2 or on a Linux GPU host.
+The runtime server is fine on Windows. QLoRA training itself is still more reliable on CUDA-backed Linux or WSL2 than native Windows for sustained work, even though the scripts are kept in-repo for convenience.
 
+## Roadmap
+
+- vector embedding identity memory
+- multi-camera identity persistence
+- synthetic-data robustness pipelines
+- event-driven scene analytics
+- predictive local automation
+- lightweight edge deployment profiles
