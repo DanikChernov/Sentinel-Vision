@@ -150,142 +150,147 @@ class VideoSourceWorker(threading.Thread):
     def _run_loop(self) -> None:
         import cv2
 
+        from .capture import open_capture
+
         capture_target = self._resolve_capture_target()
-        capture = cv2.VideoCapture(capture_target)
+        capture = open_capture(capture_target, cv2)
         if not capture.isOpened():
-            raise RuntimeError(f"Unable to open source {self.config.name}")
-        frame_interval = 1.0 / max(self.config.target_fps, 1)
-        with self.state_lock:
-            self.status = "running"
-            self.mode_status = "starting"
-            self.last_error = None
+            capture.release()
+            raise RuntimeError(f"Unable to open source {self.config.name}; check camera index, permissions and other applications")
+        try:
+            frame_interval = 1.0 / max(self.config.target_fps, 1)
+            with self.state_lock:
+                self.status = "running"
+                self.mode_status = "starting"
+                self.last_error = None
 
-        while not self.stop_event.is_set():
-            loop_started = time.perf_counter()
-            capture_started = time.perf_counter()
-            ok, frame = capture.read()
-            capture_ms = (time.perf_counter() - capture_started) * 1000
-            self.performance.record_duration("capture", capture_ms)
-            if not ok:
+            while not self.stop_event.is_set():
+                loop_started = time.perf_counter()
+                capture_started = time.perf_counter()
+                ok, frame = capture.read()
+                capture_ms = (time.perf_counter() - capture_started) * 1000
+                self.performance.record_duration("capture", capture_ms)
+                if not ok:
+                    with self.state_lock:
+                        self.status = "reconnecting"
+                        self.mode_status = "reconnecting"
+                        self.last_error = "Frame read failed; retrying"
+                    time.sleep(1.0)
+                    capture.release()
+                    capture = open_capture(capture_target, cv2)
+                    continue
+
+                captured_at = time.time()
+                self.performance.record_timestamp("input", captured_at)
+                frame = self._resize_frame(frame)
+                packet = FramePacket(
+                    source_id=self.config.source_id,
+                    frame_index=self.frame_index,
+                    captured_at=captured_at,
+                    frame=frame,
+                )
+                self.frame_buffer.set_max_seconds(max(self.config.pipeline.max_buffer_seconds, self.config.pipeline.delay_seconds + 1.0))
+                self.frame_buffer.append(packet)
+
+                process_packet = self._select_packet(packet, captured_at)
+                if process_packet is None:
+                    stats = self.performance.snapshot(
+                        total_latency_ms=0.0,
+                        buffer_delay_seconds=self.frame_buffer.buffered_seconds(),
+                        configured_delay_seconds=self.config.pipeline.delay_seconds,
+                    )
+                    with self.state_lock:
+                        self.status = "buffering"
+                        self.mode_status = "buffering_delay"
+                        self.last_error = None
+                        self.last_frame_at = captured_at
+                        self.pipeline_stats = stats
+                        self.fps = stats["output_fps"]
+                    self._pace_loop(loop_started, frame_interval)
+                    self.frame_index += 1
+                    continue
+
                 with self.state_lock:
-                    self.status = "reconnecting"
-                    self.mode_status = "reconnecting"
-                    self.last_error = "Frame read failed; retrying"
-                time.sleep(1.0)
-                capture.release()
-                capture = cv2.VideoCapture(capture_target)
-                continue
+                    self.status = "running"
+                    self.mode_status = (
+                        "running_live" if self.config.pipeline.processing_mode == ProcessingMode.live_low_latency else "running_delayed"
+                    )
 
-            captured_at = time.time()
-            self.performance.record_timestamp("input", captured_at)
-            frame = self._resize_frame(frame)
-            packet = FramePacket(
-                source_id=self.config.source_id,
-                frame_index=self.frame_index,
-                captured_at=captured_at,
-                frame=frame,
-            )
-            self.frame_buffer.set_max_seconds(max(self.config.pipeline.max_buffer_seconds, self.config.pipeline.delay_seconds + 1.0))
-            self.frame_buffer.append(packet)
+                preprocess_started = time.perf_counter()
+                preprocess_result = self.preprocessor.process(
+                    process_packet.frame,
+                    self.config.pipeline.preprocess,
+                    process_packet.frame_index,
+                )
+                self.performance.record_duration("preprocess", (time.perf_counter() - preprocess_started) * 1000)
 
-            process_packet = self._select_packet(packet, captured_at)
-            if process_packet is None:
+                detection_started = time.perf_counter()
+                detections = []
+                if self._should_run_detector(process_packet.frame_index, preprocess_result.transform.should_skip_inference):
+                    detections = self.inference.detector.detect(
+                        preprocess_result.frame,
+                        allowed_classes=set(self.config.enabled_classes) if self.config.enabled_classes else None,
+                    )
+                self.performance.record_duration("detection", (time.perf_counter() - detection_started) * 1000)
+
+                tracking_started = time.perf_counter()
+                tracks = self.tracker.update(preprocess_result.frame, detections)
+                self.performance.record_duration("tracking", (time.perf_counter() - tracking_started) * 1000)
+
+                identity_started = time.perf_counter()
+                objects, active_trackers = self._resolve_tracks(
+                    frame=process_packet.frame,
+                    preprocess_result=preprocess_result,
+                    tracks=tracks,
+                    timestamp=process_packet.captured_at,
+                )
+                lost_rows = self.identity_registry.cleanup_source_trackers(self.config.source_id, active_trackers, process_packet.captured_at)
+                self._publish_lost_rows(lost_rows, timestamp=process_packet.captured_at)
+                self.performance.record_duration("identity", (time.perf_counter() - identity_started) * 1000)
+
+                postprocess_started = time.perf_counter()
+                assembly = self.postprocessor.assemble(
+                    frame=process_packet.frame,
+                    objects=objects,
+                    timestamp=process_packet.captured_at,
+                    pipeline=self.config.pipeline,
+                )
+                self.performance.record_duration("postprocess", (time.perf_counter() - postprocess_started) * 1000)
+
+                render_started = time.perf_counter()
+                if assembly.rendered_frame is not None:
+                    preview, preview_bytes = self._encode_preview(assembly.rendered_frame)
+                    self.performance.record_timestamp("output", time.time())
+                else:
+                    preview = None
+                    preview_bytes = None
+                render_ms = (time.perf_counter() - render_started) * 1000
+                self.performance.record_duration("render", render_ms)
+                self.performance.record_timestamp("processing", time.time())
+
+                latency_ms = (time.time() - process_packet.captured_at) * 1000
                 stats = self.performance.snapshot(
-                    total_latency_ms=0.0,
-                    buffer_delay_seconds=self.frame_buffer.buffered_seconds(),
+                    total_latency_ms=latency_ms,
+                    buffer_delay_seconds=max(latency_ms / 1000.0, 0.0),
                     configured_delay_seconds=self.config.pipeline.delay_seconds,
                 )
+
+                if preview is not None and preview_bytes is not None:
+                    self._publish_preview(preview, preview_bytes)
                 with self.state_lock:
-                    self.status = "buffering"
-                    self.mode_status = "buffering_delay"
+                    self.status = "running"
                     self.last_error = None
-                    self.last_frame_at = captured_at
+                    self.last_frame_at = process_packet.captured_at
+                    self.recent_objects = assembly.objects
+                    self.counts_by_class = Counter(assembly.counts_by_class)
                     self.pipeline_stats = stats
-                    self.fps = stats["output_fps"]
+                    self.fps = stats["output_fps"] or stats["processing_fps"]
+
                 self._pace_loop(loop_started, frame_interval)
                 self.frame_index += 1
-                continue
 
-            with self.state_lock:
-                self.status = "running"
-                self.mode_status = (
-                    "running_live" if self.config.pipeline.processing_mode == ProcessingMode.live_low_latency else "running_delayed"
-                )
-
-            preprocess_started = time.perf_counter()
-            preprocess_result = self.preprocessor.process(
-                process_packet.frame,
-                self.config.pipeline.preprocess,
-                process_packet.frame_index,
-            )
-            self.performance.record_duration("preprocess", (time.perf_counter() - preprocess_started) * 1000)
-
-            detection_started = time.perf_counter()
-            detections = []
-            if self._should_run_detector(process_packet.frame_index, preprocess_result.transform.should_skip_inference):
-                detections = self.inference.detector.detect(
-                    preprocess_result.frame,
-                    allowed_classes=set(self.config.enabled_classes) if self.config.enabled_classes else None,
-                )
-            self.performance.record_duration("detection", (time.perf_counter() - detection_started) * 1000)
-
-            tracking_started = time.perf_counter()
-            tracks = self.tracker.update(preprocess_result.frame, detections)
-            self.performance.record_duration("tracking", (time.perf_counter() - tracking_started) * 1000)
-
-            identity_started = time.perf_counter()
-            objects, active_trackers = self._resolve_tracks(
-                frame=process_packet.frame,
-                preprocess_result=preprocess_result,
-                tracks=tracks,
-                timestamp=process_packet.captured_at,
-            )
-            lost_rows = self.identity_registry.cleanup_source_trackers(self.config.source_id, active_trackers, process_packet.captured_at)
-            self._publish_lost_rows(lost_rows, timestamp=process_packet.captured_at)
-            self.performance.record_duration("identity", (time.perf_counter() - identity_started) * 1000)
-
-            postprocess_started = time.perf_counter()
-            assembly = self.postprocessor.assemble(
-                frame=process_packet.frame,
-                objects=objects,
-                timestamp=process_packet.captured_at,
-                pipeline=self.config.pipeline,
-            )
-            self.performance.record_duration("postprocess", (time.perf_counter() - postprocess_started) * 1000)
-
-            render_started = time.perf_counter()
-            if assembly.rendered_frame is not None:
-                preview, preview_bytes = self._encode_preview(assembly.rendered_frame)
-                self.performance.record_timestamp("output", time.time())
-            else:
-                preview = None
-                preview_bytes = None
-            render_ms = (time.perf_counter() - render_started) * 1000
-            self.performance.record_duration("render", render_ms)
-            self.performance.record_timestamp("processing", time.time())
-
-            latency_ms = (time.time() - process_packet.captured_at) * 1000
-            stats = self.performance.snapshot(
-                total_latency_ms=latency_ms,
-                buffer_delay_seconds=max(latency_ms / 1000.0, 0.0),
-                configured_delay_seconds=self.config.pipeline.delay_seconds,
-            )
-
-            if preview is not None and preview_bytes is not None:
-                self._publish_preview(preview, preview_bytes)
-            with self.state_lock:
-                self.status = "running"
-                self.last_error = None
-                self.last_frame_at = process_packet.captured_at
-                self.recent_objects = assembly.objects
-                self.counts_by_class = Counter(assembly.counts_by_class)
-                self.pipeline_stats = stats
-                self.fps = stats["output_fps"] or stats["processing_fps"]
-
-            self._pace_loop(loop_started, frame_interval)
-            self.frame_index += 1
-
-        capture.release()
+        finally:
+            capture.release()
         with self.state_lock:
             self.status = "stopped"
             self.mode_status = "stopped"

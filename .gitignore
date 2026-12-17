@@ -17,3 +17,20 @@ artifacts/
 *.tmp
 Thumbs.db
 
+
+# Machine-specific settings and private runtime state
+.idea/
+.env
+.env.*
+!.env.example
+data/
+config/sentinel.json
+config/sentinel.yml
+config/sentinel.yaml
+config/ngrok.yml
+config/ngrok.yaml
+*.pt
+!yolov8n.pt
+*.pth
+*.safetensors
+*.onnx

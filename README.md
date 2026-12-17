@@ -194,3 +194,40 @@ The runtime server is fine on Windows. QLoRA training itself is still more relia
 - event-driven scene analytics
 - predictive local automation
 - lightweight edge deployment profiles
+
+## Windows / PyCharm camera quick start
+
+Use Python 3.12 (64-bit). Open the repository root in PyCharm and select
+`.venv/Scripts/python.exe` as its interpreter after setup. From the root:
+
+```bat
+scripts\setup_windows.cmd cuda
+scripts\run_backend.cmd
+```
+
+Omit `cuda` for a CPU-only install. CUDA requires a compatible NVIDIA driver.
+The dashboard is at http://127.0.0.1:8000 and is intentionally loopback-only
+by default; the API is not designed for unauthenticated internet exposure.
+The React modules currently load from a public CDN, and first-use appearance
+models may download from Hugging Face. Keep the optional VLM disabled initially.
+
+### Creality Nebula / USB camera
+
+Connect the USB camera and verify that Windows recognizes it as a camera.
+Close other camera apps and enable desktop-app camera access in Windows settings.
+Use an explicit index (often 0 for built-in, 1 for external; indices vary):
+
+```bat
+.venv\Scripts\python.exe scripts\probe_camera.py --index 1
+```
+
+The probe reports the actual resolution and capture backend without writing
+images. If it fails, try another index or set `SENTINEL_CAMERA_BACKEND` to
+`dshow` or `msmf` in the launching environment. The default automatically
+tries DirectShow, Media Foundation, then OpenCV's default on Windows.
+
+Add a Camera source in the dashboard with the confirmed index. Start with
+live low-latency mode and a modest target FPS. The Nebula's 1080p capability
+does not guarantee Windows driver compatibility; verify with the probe.
+No camera is opened automatically by setup or by the probe unless you run it
+with an explicit index. Runtime data and machine-specific settings stay local.

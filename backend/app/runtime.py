@@ -9,7 +9,7 @@ from importlib import metadata
 PACKAGE_MAP = {
     "fastapi": "fastapi",
     "uvicorn": "uvicorn",
-    "cv2": "opencv-python-headless",
+    "cv2": "opencv-python",
     "ultralytics": "ultralytics",
     "deep_sort_realtime": "deep-sort-realtime",
     "torch": "torch",
@@ -81,4 +81,3 @@ def missing_video_pipeline_dependencies() -> list[str]:
         for dependency in matrix["dependencies"]
         if dependency["module"] in {"cv2", "ultralytics", "deep_sort_realtime", "torch"} and not dependency["available"]
     ]
-

@@ -1,0 +1,16 @@
+{
+  "app_name": "Sentinel Vision Console",
+  "default_processing_mode": "live_low_latency",
+  "default_delay_seconds": 6.0,
+  "target_output_fps": 30,
+  "max_buffer_seconds": 12.0,
+  "detect_every_n_frames_live": 1,
+  "detect_every_n_frames_delayed": 4,
+  "inference_width": 960,
+  "inference_height": 540,
+  "enable_preprocessing": true,
+  "enable_evolution_optimizer": true,
+  "enable_prediction_engine": true,
+  "enable_debug_overlays": false,
+  "event_history_limit": 2000
+}
